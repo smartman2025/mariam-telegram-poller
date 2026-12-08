@@ -16,15 +16,14 @@
  *   - It never decides a reply. Replies are composed by the Muse agent
  *     after it has read the queue, and sent through POST /send.
  *
- * Why /send lives here (2026-12-08 pivot):
- *   The Muse-side credential swap for Telegram's url_path_segment
- *   placement does not work: the surrogate reaches Telegram literally
- *   and getMe answers 404, twice, even after a careful re-paste of the
- *   token. So the agent never holds the token and never calls the Bot
- *   API directly. The token lives only in this service's environment
- *   (TELEGRAM_BOT_TOKEN in the Render dashboard), and /send is the only
- *   way a reply leaves. bin/telegram_bot.py send stays unusable until
- *   the swap is fixed; do not use it.
+ * Why /send (and /voice) live here (2026-12-08 pivot):
+ *   The token lives only in this service's environment (TELEGRAM_BOT_TOKEN
+ *   in the Render dashboard), so the agent never holds the token and never
+ *   calls the Bot API directly. /send is how a reply leaves; /voice is how
+ *   the agent fetches a voice file to transcribe it. (An earlier note blamed
+ *   the Muse-side credential swap for the 404s; that was wrong — the stored
+ *   token contained spaces copied from BotFather's wrapped display, and a
+ *   clean token works. The swap was never proven broken.)
  *
  * Token:
  *   Set TELEGRAM_BOT_TOKEN as an environment variable in the Render
@@ -326,6 +325,58 @@ function handleRequest(request, response) {
         );
       }
     });
+    return;
+  }
+
+  // GET /voice?file_id=... - downloads a Telegram voice/audio file (by
+  // file_id) through the Bot API and streams it back. The agent uses this
+  // to transcribe voice messages: the poller holds the token, so only it
+  // can call getFile and download the file. Voice files are small; the
+  // download is capped at 10 MB.
+  if (request.method === "GET" && url.pathname === "/voice") {
+    const fileId = url.searchParams.get("file_id");
+    if (!fileId) {
+      response.writeHead(400);
+      response.end(JSON.stringify({ ok: false, error: "file_id is required" }));
+      return;
+    }
+    (async () => {
+      try {
+        const fileResponse = await fetch(
+          `${API_BASE}/bot${TOKEN}/getFile?file_id=${encodeURIComponent(fileId)}`
+        );
+        const fileBody = await fileResponse.json().catch(() => ({}));
+        if (!fileResponse.ok || !fileBody.ok || !fileBody.result || !fileBody.result.file_path) {
+          throw new Error(fileBody.description || `getFile HTTP ${fileResponse.status}`);
+        }
+        const download = await fetch(`${API_BASE}/file/bot${TOKEN}/${fileBody.result.file_path}`);
+        if (!download.ok || !download.body) {
+          throw new Error(`file download HTTP ${download.status}`);
+        }
+        const chunks = [];
+        let total = 0;
+        for await (const chunk of download.body) {
+          total += chunk.length;
+          if (total > 10 * 1024 * 1024) {
+            throw new Error("voice file over 10 MB");
+          }
+          chunks.push(chunk);
+        }
+        const buffer = Buffer.concat(chunks);
+        response.writeHead(200, {
+          "Content-Type": "audio/ogg",
+          "Content-Length": buffer.length,
+        });
+        response.end(buffer);
+      } catch (error) {
+        if (!response.headersSent) {
+          response.writeHead(502);
+          response.end(
+            JSON.stringify({ ok: false, error: String((error && error.message) || error) })
+          );
+        }
+      }
+    })();
     return;
   }
 
