@@ -11,6 +11,8 @@
  *        POST /ack     - {"update_ids": [...]} marks updates consumed
  *        POST /send    - {"chat_id", "text", "reply_to"?} sends one message
  *          through the Bot API with the token from the environment.
+ *        POST /sendVoice - {"chat_id", "voice_base64", "reply_to"?} sends a
+ *          voice message (base64 OGG Opus audio) through the Bot API.
  *
  * What this does NOT do:
  *   - It never decides a reply. Replies are composed by the Muse agent
@@ -323,6 +325,72 @@ function handleRequest(request, response) {
             retry_after: (error && error.retryAfter) || undefined,
           })
         );
+      }
+    });
+    return;
+  }
+
+  // POST /sendVoice - {"chat_id", "voice_base64", "reply_to"?} sends a
+  // voice message through the Bot API. The agent generates the audio
+  // (TTS, OGG Opus) and sends it as base64; the poller forwards it as
+  // multipart form data. Same 5-second throttle as /send (shared).
+  if (request.method === "POST" && url.pathname === "/sendVoice") {
+    let body = "";
+    request.on("data", (chunk) => (body += chunk));
+    request.on("end", async () => {
+      try {
+        const parsed = JSON.parse(body || "{}");
+        const chatId = parsed.chat_id;
+        const voiceBase64 = parsed.voice_base64;
+        if (chatId === undefined || typeof voiceBase64 !== "string" || voiceBase64.length === 0) {
+          response.writeHead(400);
+          response.end(
+            JSON.stringify({ ok: false, error: "chat_id and non-empty voice_base64 are required" })
+          );
+          return;
+        }
+        const audio = Buffer.from(voiceBase64, "base64");
+        if (audio.length === 0 || audio.length > 5 * 1024 * 1024) {
+          response.writeHead(400);
+          response.end(JSON.stringify({ ok: false, error: "voice audio must be 1 byte to 5 MB" }));
+          return;
+        }
+        const now = Date.now();
+        const waitMs = 5000 - (now - lastSendAt);
+        if (waitMs > 0) {
+          response.writeHead(429);
+          response.end(
+            JSON.stringify({ ok: false, error: "slow down", retry_after: Math.ceil(waitMs / 1000) })
+          );
+          return;
+        }
+        const form = new FormData();
+        form.append("chat_id", String(chatId));
+        form.append("voice", new Blob([audio], { type: "audio/ogg" }), "voice.oga");
+        if (parsed.reply_to) form.append("reply_to_message_id", String(parsed.reply_to));
+        const tgResponse = await fetch(`${API_BASE}/bot${TOKEN}/sendVoice`, {
+          method: "POST",
+          body: form,
+        });
+        const tgBody = await tgResponse.json().catch(() => ({}));
+        if (!tgResponse.ok || !tgBody.ok) {
+          const error = new Error(tgBody.description || `HTTP ${tgResponse.status}`);
+          error.status = tgResponse.status;
+          throw error;
+        }
+        lastSendAt = Date.now();
+        response.writeHead(200);
+        response.end(
+          JSON.stringify({
+            ok: true,
+            message_id: tgBody.result.message_id,
+            chat_id: tgBody.result.chat && tgBody.result.chat.id,
+          })
+        );
+      } catch (error) {
+        const status = error.status === 429 ? 429 : 502;
+        response.writeHead(status);
+        response.end(JSON.stringify({ ok: false, error: String((error && error.message) || error) }));
       }
     });
     return;
