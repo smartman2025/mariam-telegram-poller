@@ -1,0 +1,22 @@
+# Render Blueprint - one-click deploy of the Mariam Telegram polling service.
+# In Render: New -> Blueprint -> connect the repo containing server/ -> Apply.
+# Free tier: no card. Render sets PORT automatically; server.js reads it.
+# After deploy, set TELEGRAM_BOT_TOKEN in the Render dashboard under
+# Environment (paste the token from @BotFather there, never in this repo).
+# The service sleeps after about 15 minutes without inbound traffic; the
+# agent's scheduled /health check wakes it (roughly 30-60 seconds).
+services:
+  - type: web
+    name: mariam-telegram-poller
+    env: node
+    plan: free
+    rootDir: server
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: POLL_TIMEOUT
+        value: 30
+      # TELEGRAM_BOT_TOKEN is set in the Render dashboard, not here.
