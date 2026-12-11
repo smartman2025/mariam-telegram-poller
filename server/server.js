@@ -13,6 +13,10 @@
  *          through the Bot API with the token from the environment.
  *        POST /sendVoice - {"chat_id", "voice_base64", "reply_to"?} sends a
  *          voice message (base64 OGG Opus audio) through the Bot API.
+ *        POST /sendVideo - multipart/form-data with "video" (mp4, up to
+ *          50 MB), optional "chat_id" (default -5164795516, Mohamed Work
+ *          Space) and optional "caption" (max 1024 chars); forwards the
+ *          video to the Bot API sendVideo. Same 5-second throttle as /send.
  *
  * What this does NOT do:
  *   - It never decides a reply. Replies are composed by the Muse agent
@@ -232,6 +236,45 @@ async function sendMessage(chatId, text, replyTo) {
   return body.result;
 }
 
+// Minimal multipart/form-data parser (no dependencies).
+// Returns { fields: {name: string}, files: {name: {filename, contentType, data: Buffer}} }.
+function parseMultipart(body, boundary) {
+  const boundaryBuf = Buffer.from(`--${boundary}`);
+  const fields = {};
+  const files = {};
+  let idx = body.indexOf(boundaryBuf, 0);
+  if (idx === -1) throw new Error("multipart boundary not found");
+  let start = idx + boundaryBuf.length;
+  for (;;) {
+    if (body[start] === 45 && body[start + 1] === 45) break; // "--" = end
+    if (body[start] === 13 && body[start + 1] === 10) start += 2;
+    const headerEnd = body.indexOf("\r\n\r\n", start);
+    if (headerEnd === -1) throw new Error("malformed multipart headers");
+    const headers = body.subarray(start, headerEnd).toString("utf8");
+    const dataStart = headerEnd + 4;
+    const next = body.indexOf(Buffer.concat([Buffer.from("\r\n"), boundaryBuf]), dataStart);
+    if (next === -1) throw new Error("malformed multipart body");
+    const data = body.subarray(dataStart, next);
+    const nameMatch = headers.match(/name="([^"]+)"/);
+    const fileMatch = headers.match(/filename="([^"]*)"/);
+    const typeMatch = headers.match(/Content-Type:\s*([^\r\n]+)/i);
+    if (nameMatch) {
+      const name = nameMatch[1];
+      if (fileMatch && fileMatch[1] !== "") {
+        files[name] = {
+          filename: fileMatch[1],
+          contentType: (typeMatch && typeMatch[1].trim()) || "application/octet-stream",
+          data: Buffer.from(data),
+        };
+      } else {
+        fields[name] = data.toString("utf8");
+      }
+    }
+    start = next + 2 + boundaryBuf.length;
+  }
+  return { fields, files };
+}
+
 function handleRequest(request, response) {
   const url = new URL(request.url, "http://localhost");
   response.setHeader("Content-Type", "application/json");
@@ -391,6 +434,95 @@ function handleRequest(request, response) {
         const status = error.status === 429 ? 429 : 502;
         response.writeHead(status);
         response.end(JSON.stringify({ ok: false, error: String((error && error.message) || error) }));
+      }
+    });
+    return;
+  }
+
+  // POST /sendVideo - multipart/form-data with "video" (mp4, up to 50 MB),
+  // optional "chat_id" (default -5164795516, Mohamed Work Space) and
+  // optional "caption" (max 1024 chars). Forwards to the Bot API sendVideo.
+  // Same 5-second throttle as /send and /sendVoice (shared).
+  if (request.method === "POST" && url.pathname === "/sendVideo") {
+    const contentType = request.headers["content-type"] || "";
+    const boundaryMatch = contentType.match(/multipart\/form-data;\s*boundary=(.+)/i);
+    if (!boundaryMatch) {
+      response.writeHead(400);
+      response.end(JSON.stringify({ ok: false, error: "multipart/form-data with a video file is required" }));
+      return;
+    }
+    const boundary = boundaryMatch[1].replace(/^"|"$/g, "");
+    const chunks = [];
+    let total = 0;
+    let tooLarge = false;
+    request.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > 55 * 1024 * 1024) { tooLarge = true; return; }
+      chunks.push(chunk);
+    });
+    request.on("end", async () => {
+      try {
+        if (tooLarge) {
+          response.writeHead(413);
+          response.end(JSON.stringify({ ok: false, error: "upload over 55 MB" }));
+          return;
+        }
+        const body = Buffer.concat(chunks);
+        const { fields, files } = parseMultipart(body, boundary);
+        const video = files.video;
+        if (!video || video.data.length === 0) {
+          response.writeHead(400);
+          response.end(JSON.stringify({ ok: false, error: "video file (field \"video\") is required" }));
+          return;
+        }
+        if (video.data.length > 50 * 1024 * 1024) {
+          response.writeHead(413);
+          response.end(JSON.stringify({ ok: false, error: "video over 50 MB" }));
+          return;
+        }
+        const chatId = fields.chat_id !== undefined && fields.chat_id !== ""
+          ? fields.chat_id
+          : "-5164795516";
+        const caption = fields.caption || "";
+        if (caption.length > 1024) {
+          response.writeHead(400);
+          response.end(JSON.stringify({ ok: false, error: "caption over 1024 characters" }));
+          return;
+        }
+        const now = Date.now();
+        const waitMs = 5000 - (now - lastSendAt);
+        if (waitMs > 0) {
+          response.writeHead(429);
+          response.end(JSON.stringify({ ok: false, error: "slow down", retry_after: Math.ceil(waitMs / 1000) }));
+          return;
+        }
+        const form = new FormData();
+        form.append("chat_id", String(chatId));
+        form.append("video", new Blob([video.data], { type: video.contentType || "video/mp4" }), video.filename || "video.mp4");
+        if (caption) form.append("caption", caption);
+        const tgResponse = await fetch(`${API_BASE}/bot${TOKEN}/sendVideo`, {
+          method: "POST",
+          body: form,
+        });
+        const tgBody = await tgResponse.json().catch(() => ({}));
+        if (!tgResponse.ok || !tgBody.ok) {
+          const error = new Error(tgBody.description || `HTTP ${tgResponse.status}`);
+          error.status = tgResponse.status;
+          throw error;
+        }
+        lastSendAt = Date.now();
+        response.writeHead(200);
+        response.end(JSON.stringify({
+          ok: true,
+          message_id: tgBody.result.message_id,
+          chat_id: tgBody.result.chat && tgBody.result.chat.id,
+        }));
+      } catch (error) {
+        const status = error.status === 429 ? 429 : 502;
+        if (!response.headersSent) {
+          response.writeHead(status);
+          response.end(JSON.stringify({ ok: false, error: String((error && error.message) || error) }));
+        }
       }
     });
     return;
